@@ -163,6 +163,11 @@ const CONFIG = {
     LOCK_PITCH_CM: { PAG: 223, PMC: 244 },
 
     ROTATED_PALLET: {
+        // Мануал называет это LONGITUDINAL ULD LOADING, позиции LNG 1 и LNG 2
+        // (1-60-021: B.A. 904.5-1030.5 и 1030.5-1156.5, то есть по 126 in
+        // пола на каждую). Предел веса на позицию LNG — 10000 lb / 4536 кг
+        // (1-60-003), против 2948 кг на обычной позиции.
+        max_gross_weight: 4536,
         max_cargo_length: 600,   // предельная длина груза вместе со свесом
         floor_base: 317,         // длина самого паллета по полу в повороте
         clearance: 10,           // зазор от свеса до соседней позиции
@@ -279,7 +284,8 @@ class Pallet {
         // бóльшую длину пола, поэтому предел берём как у усиленных позиций
         // (PAG 4264 кг, PMC 4652 кг) — решение загрузчика.
         this.maxGrossWeight = this.rotated
-            ? Math.max(config.default_weight, ...Object.values(config.weight_limits))
+            ? (CONFIG.ROTATED_PALLET.max_gross_weight
+               || Math.max(config.default_weight, ...Object.values(config.weight_limits)))
             : (config.weight_limits[id] || config.default_weight);
         this.tareWeight = config.tare_weight;
         this.woodWeight = config.euro_wood_weight || 0;   // деревянные евро-паллеты (0 если выкл.)
