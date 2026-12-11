@@ -729,7 +729,7 @@ const Packer = {
      * @param {boolean} seedGrid  start from the optimal grid of the largest box type
      * @returns {Object|null} { placements, placedWeight, placedVolume, height, availCross }
      */
-    fillTier: (container, tierHeight, candidates, caps, seedGrid, supportRects, supportRaw) => {
+    fillTier: (container, tierHeight, candidates, caps, seedGrid, supportRects, supportRaw, existing) => {
         const topZ = container.currentHeight + tierHeight;
         if (topZ > container.maxHeight + 0.001) return null;
 
@@ -792,6 +792,15 @@ const Packer = {
             free = [{ x: 0, y: 0, w: availCross, l: availLong }];
         }
 
+        // Добор: в ярусе уже стоят коробки — вычитаем их из свободного места.
+        if (existing && existing.length) {
+            for (const e of existing) {
+                free = Packer.updateFreeRects(free,
+                    { x: e.x - crossOffset, y: e.y, w: e.w, l: e.l });
+            }
+            if (!free.length) return null;
+        }
+
         const placements = [];
         let placedWeight = 0, placedVolume = 0;
 
@@ -838,10 +847,10 @@ const Packer = {
             const e = entries[0];
             // На верхних ярусах сетку раскладываем внутри опорной площадки,
             // а не по всему полу — иначе её коробки встанут над пустотой.
-            const base = supportRects
+            const base = (supportRects || (existing && existing.length))
                 ? free.slice().sort((a, b) => (b.w * b.l) - (a.w * a.l))[0]
                 : { x: 0, y: 0, w: availCross, l: availLong };
-            const fps = e.footprints.filter(fp => fp.w <= base.w && fp.l <= base.l);
+            const fps = base ? e.footprints.filter(fp => fp.w <= base.w && fp.l <= base.l) : [];
             if (base && fps.length) {
                 const layout = Packer.gridLayout(base.w, base.l, fps[0], fps[1] || fps[0])
                     .map(p => ({ ...p, x: p.x + base.x, y: p.y + base.y }));
@@ -1477,6 +1486,99 @@ const Packer = {
             }
         };
 
+        // ── ДОБОР СВОБОДНОГО ПОЛА В УЖЕ НАЧАТЫХ ЯРУСАХ ──────────────────
+        // Основной проход жадный: ярус набирается один раз и больше не
+        // пересматривается. Если в ярусе осталась свободная площадь (например,
+        // на поддоне стоит одна коробка высотой 116 см, а пол пустой), то груз,
+        // оставшийся «за бортом», туда не попадал. Здесь мы возвращаемся к уже
+        // выложенным ярусам и ставим в свободное место оставшиеся коробки —
+        // с теми же проверками: контур фюзеляжа, опора снизу, вес, дверь,
+        // высота не больше высоты яруса (чтобы не трогать ярусы выше).
+        const fillGaps = (targetItems) => {
+            let added = 0;
+            for (const p of pallets) {
+                if (p.rotated) continue;
+                const modeOK = (it) => {
+                    const m = it.mode || 'AUTO';
+                    if (m === 'ROT') return false;
+                    if (m === 'EURO') return !!p.config.euro;
+                    if (m === 'STD') return !p.config.euro;
+                    return true;
+                };
+                for (let li = 0; li < p.layers.length; li++) {
+                    const layer = p.layers[li];
+                    const isTop = li === p.layers.length - 1;
+                    const container = {
+                        crossWidth: (z) => Math.min(p.config.length_cross, p.getFuselageWidth(z)),
+                        longLength: p.config.width_long,
+                        maxHeight: layer.z_start + layer.height,
+                        currentHeight: layer.z_start,
+                        exactHeightPool: false
+                    };
+                    const caps = {
+                        weightRemaining: p.remainingWeight(),
+                        grossRemaining: maxGrossLimit - currentTotalGross
+                    };
+                    if (caps.weightRemaining <= 0 || caps.grossRemaining <= 0) continue;
+
+                    const candidates = [];
+                    for (const item of targetItems) {
+                        if (item.count <= 0 || !modeOK(item)) continue;
+                        if (item.weight > caps.weightRemaining || item.weight > caps.grossRemaining) continue;
+                        // noStack: безопасно только на верхнем ярусе, и тогда поддон закрывается
+                        if (item.noStack && !isTop) continue;
+                        if (!Packer.fitsThroughDoor(item, CONFIG.DOOR_MAIN)) continue;
+                        for (const variant of item.getVariants()) {
+                            if (variant.h > layer.height + 0.001) continue;
+                            candidates.push({ item, variant });
+                        }
+                    }
+                    if (!candidates.length) continue;
+
+                    let supportRects = null, supportRaw = null;
+                    if (li > 0) {
+                        const prev = p.layers[li - 1];
+                        supportRaw = Packer.tierSupportRects({ height: prev.height, placements: prev.placements });
+                        if (!supportRaw || !supportRaw.length) continue;
+                        supportRects = Packer.mergeSupportRects(supportRaw, {
+                            x: 0, y: 0,
+                            w: Packer.containerWidthAt(container, 0),
+                            l: container.longLength
+                        });
+                        if (!supportRects.length) continue;
+                    }
+
+                    // Каждый вариант (с выделением по одному ярусу) — пробуем оба режима
+                    let best = null;
+                    for (const seedGrid of [false, true]) {
+                        const t = Packer.fillTier(container, layer.height, candidates, caps,
+                            seedGrid, supportRects, supportRaw, layer.placements);
+                        if (t && (!best || t.placedVolume > best.placedVolume)) best = t;
+                    }
+                    if (!best) continue;
+
+                    let closePallet = false;
+                    for (const pl of best.placements) {
+                        pl.item.count -= 1;
+                        if (pl.item.noStack) closePallet = true;
+                        layer.placements.push({
+                            name: pl.name, x: pl.x, y: pl.y, w: pl.w, l: pl.l, h: pl.h, weight: pl.weight
+                        });
+                    }
+                    layer.count = layer.placements.length;
+                    layer.total_weight += best.placedWeight;
+                    layer.contents = Packer.summariseTier(layer.placements);
+                    layer.box_name = layer.contents.length > 1
+                        ? `Mixed — ${layer.contents.length} types` : layer.contents[0].name;
+                    p.currentWeight += best.placedWeight;
+                    currentTotalGross += best.placedWeight;
+                    added += best.placements.length;
+                    if (closePallet) p.currentHeight = p.config.max_height;
+                }
+            }
+            return added;
+        };
+
         let lowerDeckResults = [];
 
         // Usable floor width of a belly compartment. The AFT hold narrows toward
@@ -1612,9 +1714,17 @@ const Packer = {
         // PASS 4 — everything still outstanding goes onto the pallets.
         packToPallets(flexibleItems);
 
+        // PASS 4b — добор свободного пола в уже начатых ярусах (см. fillGaps).
+        fillGaps(mustMainItems);
+        fillGaps(flexibleItems);
+
         // PASS 5 — anything the main deck could not take, retry in the belly
         // (weight caps on a pallet may have blocked it earlier).
         packToLowerDeck(flexibleItems);
+
+        // PASS 6 — после подвала на поддонах мог освободиться вес: ещё раз добираем.
+        fillGaps(mustMainItems);
+        fillGaps(flexibleItems);
 
         return {
             pallets,

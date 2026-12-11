@@ -1596,7 +1596,7 @@ class CargoApp {
     }
 }
 
-const BUILD_VERSION = '4.9';
+const BUILD_VERSION = '5.0';
 console.log(`SkyGuard Cargo Optimizer — build ${BUILD_VERSION}`);
 
 window.app = new CargoApp();
